@@ -615,15 +615,17 @@ static void billAcceptorBegin() {
 // The channel mask is unknown, so the next update sends it again. It is out
 // of the 16-bit range on purpose: 0xFFFF is a real mask (16 channels open),
 // and mistaking it for "unknown" would skip the command that reopens them.
-// A master inhibit from anywhere else (185) clears a note the mask still
-// thinks is open, so the mask is marked unknown unless this write is part of
-// applying the mask.
+// Any write from elsewhere (master inhibit 185, enable 184, or a channel
+// inhibit/uninhibit) changes what the NV10 accepts behind the mask's back,
+// so the mask is marked unknown unless this write is part of applying it.
+// Otherwise e.g. offline arming opens every channel, and a later mask of 0
+// matches the stale cache and is never sent.
 static const uint32_t kNoteMaskUnknown = 0x10000;
 static uint32_t enabledNoteMask = kNoteMaskUnknown;
 static bool noteMaskOwnsWrite = false;
 
 static size_t billAcceptorWrite(uint8_t value) {
-  if (value == 185 && !noteMaskOwnsWrite) {
+  if (!noteMaskOwnsWrite) {
     enabledNoteMask = kNoteMaskUnknown;
   }
   if (BILL_ACCEPTOR_ENABLED) {
@@ -1435,8 +1437,36 @@ void completeStartupAfterPortal() {
   pendingPreflight = true;
 }
 
+// The NV10 channels are one list: currency one, then two, then three.
+// billAmountIntOne holds the merged list; originalSize* are the slot counts.
+// A currency without a label or code has no slots.
+static void mergeBillChannelMaps() {
+  originalSizeOne = billAmountIntOne.size();
+  originalSizeTwo = billAmountIntTwo.size();
+  originalSizeThree = billAmountIntThree.size();
+
+  if ((deviceState.currencyATM2[0] != '\0') || (currencyTwo[0] != '\0')) {
+    billAmountIntOne.insert(billAmountIntOne.end(), billAmountIntTwo.begin(),
+                            billAmountIntTwo.end());
+  } else {
+    originalSizeTwo = 0;
+  }
+  if ((deviceState.currencyATM3[0] != '\0') || (currencyThree[0] != '\0')) {
+    billAmountIntOne.insert(billAmountIntOne.end(), billAmountIntThree.begin(),
+                            billAmountIntThree.end());
+  } else {
+    originalSizeThree = 0;
+  }
+}
+
 void reloadRuntimeConfigFromFlash() {
   Serial.println("Reloading runtime config from FlashFS");
+
+  // billAmountIntOne still holds the merged list from boot. Cut it back to
+  // currency one, so a failed /first.json read below does not merge twice.
+  if (billAmountIntOne.size() > originalSizeOne) {
+    billAmountIntOne.resize(originalSizeOne);
+  }
 
   File paramFile = FlashFS.open(PARAM_FILE, "r");
   if (paramFile) {
@@ -1500,6 +1530,12 @@ void reloadRuntimeConfigFromFlash() {
     maxamount3 = thirdCfg.maxAmount;
     charge3 = thirdCfg.charge;
   }
+
+  // Same merge as at boot. Without it the currency two/three channels drop
+  // out of the list, and their notes are stacked but never credited.
+  mergeBillChannelMaps();
+  // The channel map may have changed; send the full mask on the next arm.
+  enabledNoteMask = kNoteMaskUnknown;
 
   if (configService.loadGuiConfig(FlashFS, GUI_FILE, guiConfig)) {
     if (guiConfig.fundingSource[0] != '\0') {
@@ -2278,28 +2314,7 @@ void setup() {
   });
   bootStage(37, "save gui aux configured");
 
-  originalSizeOne = billAmountIntOne.size();
-  originalSizeTwo = billAmountIntTwo.size();
-  originalSizeThree = billAmountIntThree.size();
-  bootStage(38, "bill vectors sized");
-
-  // First merge billAmountIntOne and billAmountIntTwo
-  if ((deviceState.currencyATM2[0] != '\0') || (currencyTwo[0] != '\0')) {
-    billAmountIntOne.insert(billAmountIntOne.end(), billAmountIntTwo.begin(),
-                            billAmountIntTwo.end());
-  } else {
-    // Channel ranges and per-currency crediting count these slots; a
-    // currency that was not merged has none.
-    originalSizeTwo = 0;
-  }
-  // Check if currencyATM3 is not empty
-  if ((deviceState.currencyATM3[0] != '\0') || (currencyThree[0] != '\0')) {
-    // Then merge billAmountIntThree into the now-extended billAmountIntOne
-    billAmountIntOne.insert(billAmountIntOne.end(), billAmountIntThree.begin(),
-                            billAmountIntThree.end());
-  } else {
-    originalSizeThree = 0;
-  }
+  mergeBillChannelMaps();
   bootStage(39, "bill vectors merged");
 
   /*********************************************************/
@@ -3268,7 +3283,7 @@ void uninhibitAllChannels() {
     return;
   Serial.println("NV10: uninhibiting all channels (mixed currency)");
   for (int i = 0; i < totalChannels; i++) {
-    SerialPort1.write(UNINHIBIT_START + i);
+    billAcceptorWrite(UNINHIBIT_START + i);
     delay(25);
   }
   delay(100);
@@ -3322,7 +3337,7 @@ void setCurrency(const char *newCurrency, bool skipInhibit = false) {
 #if BILL_ACCEPTOR_ENABLED
   Serial.println("NV10: inhibiting all channels (131..146)");
   for (int i = 0; i < 16; i++) {
-    SerialPort1.write(INHIBIT_START + i);
+    billAcceptorWrite(INHIBIT_START + i);
     delay(100);
   }
   delay(100);
@@ -3340,7 +3355,7 @@ void setCurrency(const char *newCurrency, bool skipInhibit = false) {
     Serial.print(currencySelected);
     Serial.print(": ");
     Serial.println(channelCode);
-    SerialPort1.write(channelCode);
+    billAcceptorWrite(channelCode);
     delay(200);
   }
   delay(100);
@@ -3832,12 +3847,22 @@ static void armAcceptorIfQuoted() {
     acceptorArmed = true;
     return;
   }
+  if (mixedCurrenciesConfigured()) {
+    // Offline LNbits. With several currencies every note is credited as a
+    // mixed sale, and the offline LNURL refuses mixed sales (one fiat amount
+    // per link). Keep the acceptor shut until WiFi is back.
+    applyNoteMask(0, 0, "sats");
+    acceptorArmed = false;
+    showMainHold("Offline - waiting for WiFi");
+    return;
+  }
   if (acceptorArmed) {
     return;
   }
   // Offline LNbits pays out through the stored LNURL-device link, which
   // encodes the fiat amount directly - no BTC price is needed, and the wallet
   // cannot be read, so the quote and wallet gates are skipped.
+  hideMainHold();
   uninhibitAllChannels();
   enableAcceptor();
   acceptorArmed = true;
@@ -5789,6 +5814,10 @@ void loop() {
       if (mask == 0 && labelMaxAmount != nullptr && !mixedLimitExceededAutoProceed) {
         setLabelTextIfChanged(labelMaxAmount, "Max reached — press FINISH");
       }
+    } else {
+      // WiFi dropped mid-sale with several currencies: the offline LNURL
+      // cannot pay a mixed sale, so take no further notes.
+      applyNoteMask(0, 0, "sats");
     }
 
     // maxamountSelected of 0 is an empty "max withdraw" field, not a limit of

@@ -345,6 +345,10 @@ static void priceBalanceTaskFunc(void *param) {
 void startPriceBalanceTask(DeviceState *ds, SessionState *ss) {
   g_deviceState = ds;
   g_sessionState = ss;
+  // A settings reload re-runs the startup path. One task only: a second one
+  // would share g_taskHttp/g_taskTls with the first.
+  if (g_requestQueue)
+    return;
   g_requestQueue = xQueueCreate(4, sizeof(PriceBalanceRequest));
   g_dataMutex = xSemaphoreCreateMutex();
   if (!g_requestQueue || !g_dataMutex)
